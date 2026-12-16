@@ -1,0 +1,32 @@
+# The manifest: what the tool is, how it runs, what it takes.
+# Guide: https://freva-nextgen.readthedocs.io/en/latest/tools/writing/
+name = "example"
+version = "0.1.0"
+title = "Example: statistics along time"
+summary = "Computes the mean, minimum or maximum of a variable along time."
+authors = ["Your Name <you@example.org>"]
+error_hint = "Open an issue at https://github.com/freva-forge/example/issues"
+
+[run]
+# Runs in the tool's directory; gets the job input's path as last argument.
+command = ["python", "src/main.py"]
+environment = { pixi = "default" }
+
+[run.resources]
+cpus = 1
+mem = "4G"
+time = "00:30:00"
+
+# An example: the files of one variable, found by the server's search.
+[parameters.variable]
+type = "databrowser"
+search_key = "variable"
+search_result = "input_files"
+mandatory = true
+help = "The variable to work on."
+
+[parameters.operation]
+type = "string"
+choices = ["mean", "min", "max"]
+default = "mean"
+help = "What to compute along the time axis."

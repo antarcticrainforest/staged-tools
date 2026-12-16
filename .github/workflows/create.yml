@@ -1,0 +1,105 @@
+# When a tool is merged: create freva-forge/<tool> from the template and
+# the contribution, make its maintainers maintainers, protect main, and
+# take the tool out of staged-tools.
+#
+# Needs the org's GitHub App (freva-forge-bot): its id in the variable
+# FORGE_APP_ID and its private key in the secret FORGE_APP_PRIVATE_KEY,
+# both available to this repository only. Runs only on pushes to main
+# (merged and reviewed code), never on pull requests.
+name: Create tool repositories
+
+on:
+  push:
+    branches: [main]
+    paths: ["tools/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: create-tools
+  cancel-in-progress: false
+
+jobs:
+  create:
+    name: Create
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Which tools
+        id: ready
+        run: |
+          tools=$(python3 .github/scripts/forge.py ready)
+          echo "Tools to create: $tools"
+          echo "tools=$tools" >> "$GITHUB_OUTPUT"
+
+      - name: The bot's token
+        if: steps.ready.outputs.tools != '[]'
+        id: bot
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ vars.FORGE_APP_ID }}
+          private-key: ${{ secrets.FORGE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+
+      - uses: prefix-dev/setup-pixi@v0.11.3
+        if: steps.ready.outputs.tools != '[]'
+        with:
+          run-install: false
+
+      - name: Create the repositories
+        if: steps.ready.outputs.tools != '[]'
+        env:
+          GH_TOKEN: ${{ steps.bot.outputs.token }}
+          ORG: ${{ github.repository_owner }}
+          TOOLS: ${{ steps.ready.outputs.tools }}
+          TEMPLATE: gh:${{ github.repository_owner }}/tool-template
+          BOT: ${{ steps.bot.outputs.app-slug }}[bot]
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet copier
+          git config --global user.name "$BOT"
+          git config --global user.email "$BOT@users.noreply.github.com"
+          work=$(mktemp -d)
+          for name in $(echo "$TOOLS" | python3 -c 'import json,sys; print(" ".join(json.load(sys.stdin)))'); do
+            tool="tools/$name"
+            echo "::group::$name"
+            python3 .github/scripts/forge.py validate "$tool"
+            if gh api "repos/$ORG/$name" --silent 2>/dev/null; then
+              echo "::error::$ORG/$name exists already"; exit 1
+            fi
+            # The template's files, then the contribution's on top
+            mapfile -t answers < <(python3 .github/scripts/forge.py answers "$tool")
+            copier copy --trust --defaults "${answers[@]}" "$TEMPLATE" "$work/$name"
+            cp -R "$tool"/. "$work/$name"/
+            ( cd "$work/$name" && { [ -f pixi.lock ] || pixi lock; } )
+            summary=$(python3 .github/scripts/forge.py info "$tool" summary)
+            gh repo create "$ORG/$name" --public --description "$summary" \
+              --homepage "https://github.com/$ORG/$name#readme"
+            gh api -X PUT "repos/$ORG/$name/topics" -f "names[]=freva-tool" --silent
+            ( cd "$work/$name" && git init -q -b main && git add -A \
+              && git commit -q -m "$name: from freva-forge/staged-tools (${{ github.sha }})" \
+              && git push -q "https://x-access-token:$GH_TOKEN@github.com/$ORG/$name.git" main )
+            for handle in $(python3 .github/scripts/forge.py info "$tool" maintainers); do
+              gh api -X PUT "repos/$ORG/$name/collaborators/$handle" -f permission=maintain --silent
+            done
+            # main: changes only by pull request with one approval, no force pushes
+            gh api -X POST "repos/$ORG/$name/rulesets" --input - --silent <<JSON
+          {"name": "main", "target": "branch", "enforcement": "active",
+           "conditions": {"ref_name": {"include": ["~DEFAULT_BRANCH"], "exclude": []}},
+           "rules": [{"type": "deletion"}, {"type": "non_fast_forward"},
+                     {"type": "pull_request", "parameters": {
+                        "required_approving_review_count": 1,
+                        "dismiss_stale_reviews_on_push": true,
+                        "require_code_owner_review": false,
+                        "require_last_push_approval": false,
+                        "required_review_thread_resolution": false}}]}
+          JSON
+            git rm -rq "$tool"
+            echo "Created https://github.com/$ORG/$name"
+            echo "::endgroup::"
+          done
+          git commit -q -m "Created as repositories: $(echo "$TOOLS" | tr -d '[]"')"
+          git push -q "https://x-access-token:$GH_TOKEN@github.com/${{ github.repository }}.git" HEAD:main
