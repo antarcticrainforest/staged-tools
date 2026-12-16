@@ -43,6 +43,7 @@ jobs:
       TOOL: tools/${{ matrix.tool }}
       NAME: ${{ matrix.tool }}
       GH_TOKEN: ${{ github.token }}
+      FREVA_TOOL: "freva-tool @ git+https://github.com/freva-org/freva-nextgen.git@refactor#subdirectory=freva-tool"
     steps:
       - uses: actions/checkout@v7
 
@@ -72,7 +73,8 @@ jobs:
       - name: The manifest
         if: steps.exists.outputs.yes == 'true'
         run: |
-          python -m pip install --quiet freva-tool
+          # not on PyPI yet (a prototype): from freva-nextgen's git
+          python -m pip install --quiet "$FREVA_TOOL"
           freva-tool check --strict "$TOOL"
 
       - uses: prefix-dev/setup-pixi@v0.11.3

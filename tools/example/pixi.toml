@@ -21,7 +21,8 @@ sample-data = "test -d sample-data || git clone --depth 1 https://github.com/fre
 pytest = "*"
 
 [feature.test.pypi-dependencies]
-freva-tool = ">=2612.0.0"
+# freva-tool isn't on PyPI yet (freva-forge is a prototype): from git
+freva-tool = { git = "https://github.com/freva-org/freva-nextgen.git", branch = "refactor", subdirectory = "freva-tool" }
 
 [feature.test.tasks]
 check = "freva-tool check --strict"
