@@ -4,6 +4,8 @@
 #   rerender   copier update from freva-forge/tool-template
 #   update     rerender, then pixi update (the changes in the PR text)
 #   check      freva-tool check and the tests; the result as a comment
+#   automerge  in a pull request the bot opened: merge it once its CI is
+#              green, if it changes only template files and pixi.lock
 #
 # A tool repository's bot.yml only rings the bell: it starts this workflow
 # with the freva-forge-dispatch app, whose key every tool repository can
@@ -15,6 +17,7 @@
 #   request  (bot token)  reads and checks the request
 #   work     (no token)   runs copier, pixi, the tests; a patch and a summary
 #   answer   (bot token)  pushes the patch, opens the PR, comments
+#   merge    (bot token)  for automerge: waits for the CI, merges
 name: Bot commands
 
 on:
@@ -44,6 +47,7 @@ jobs:
       command: ${{ steps.read.outputs.command }}
       branch: ${{ steps.read.outputs.branch }}
       pr: ${{ steps.read.outputs.pr }}
+      sha: ${{ steps.read.outputs.sha }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -65,6 +69,7 @@ jobs:
           REPO: ${{ inputs.repo }}
           ISSUE: ${{ inputs.issue }}
           COMMENT: ${{ inputs.comment }}
+          BOT: ${{ steps.bot.outputs.app-slug }}[bot]
         run: |
           set -euo pipefail
           [[ "$REPO" =~ ^[a-z0-9][a-z0-9_-]{0,63}$ ]] || { echo "::error::bad repo"; exit 1; }
@@ -111,13 +116,32 @@ jobs:
             fi
             branch=$(jq -r .head.ref <<<"$pull") pr="$ISSUE"
           fi
+          sha=""
+          if [ "$command" = automerge ]; then
+            refuse() {
+              gh issue comment "$ISSUE" -R "$ORG/$REPO" --body "I won't automerge this: $1"
+              exit 0
+            }
+            [ -n "$pr" ] || refuse "\`automerge\` works in a pull request I opened (rerender, update)."
+            [ "$(jq -r .user.login <<<"$pull")" = "$BOT" ] || refuse "I only merge pull requests I opened."
+            [ "$(jq -r .state <<<"$pull")" = open ] || refuse "it isn't open."
+            email="$(gh api "users/$BOT" --jq .id)+$BOT@users.noreply.github.com"
+            others=$(gh api --paginate "repos/$ORG/$REPO/pulls/$ISSUE/commits" \
+              --jq ".[] | select(.commit.author.email != \"$email\") | .sha")
+            [ -z "$others" ] || refuse "there are commits that aren't mine; a maintainer reviews and merges it."
+            gh api --paginate "repos/$ORG/$REPO/pulls/$ISSUE/files" --jq '.[].filename' > files
+            if ! refused=$(python3 .github/scripts/forge.py template-only < files); then
+              refuse "it changes $(echo "$refused" | sed 's/.*/`&`/' | paste -sd, - | sed 's/,/, /g'), not only template files and \`pixi.lock\`."
+            fi
+            sha=$(jq -r .head.sha <<<"$pull")
+          fi
           echo "$author asks for: $command (on ${branch:-a new branch})"
-          { echo "command=$command"; echo "branch=$branch"; echo "pr=$pr"; } >> "$GITHUB_OUTPUT"
+          { echo "command=$command"; echo "branch=$branch"; echo "pr=$pr"; echo "sha=$sha"; } >> "$GITHUB_OUTPUT"
 
   work:
     name: Do it
     needs: request
-    if: needs.request.outputs.command != ''
+    if: needs.request.outputs.command != '' && needs.request.outputs.command != 'automerge'
     runs-on: ubuntu-latest
     permissions: {}
     env:
@@ -189,7 +213,9 @@ jobs:
   answer:
     name: Answer
     needs: [request, work]
-    if: always() && needs.request.outputs.command != ''
+    if: >-
+      always() && needs.request.outputs.command != ''
+      && needs.request.outputs.command != 'automerge'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v8
@@ -232,7 +258,7 @@ jobs:
             echo "Everything is up to date already, nothing to $COMMAND." | say; exit 0
           fi
           git config --global user.name "$BOT"
-          git config --global user.email "$BOT@users.noreply.github.com"
+          git config --global user.email "$(gh api "users/$BOT" --jq .id)+$BOT@users.noreply.github.com"
           git clone -q ${BRANCH:+--branch "$BRANCH"} \
             "https://x-access-token:$GH_TOKEN@github.com/$ORG/$REPO.git" tool
           cd tool
@@ -257,4 +283,54 @@ jobs:
                 --body "$body")
             fi
             echo "Here you go: $url" | say
+          fi
+
+  merge:
+    name: Merge when green
+    needs: request
+    if: needs.request.outputs.command == 'automerge' && needs.request.outputs.sha != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: The bot's token
+        id: bot
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ vars.FORGE_APP_ID }}
+          private-key: ${{ secrets.FORGE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+
+      - name: Wait for the CI, then merge
+        env:
+          GH_TOKEN: ${{ steps.bot.outputs.token }}
+          ORG: ${{ github.repository_owner }}
+          REPO: ${{ inputs.repo }}
+          PR: ${{ needs.request.outputs.pr }}
+          SHA: ${{ needs.request.outputs.sha }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          say() { gh issue comment "$PR" -R "$ORG/$REPO" --body "$1"; }
+          state=pending
+          for _ in $(seq 120); do
+            state=$(gh api "repos/$ORG/$REPO/commits/$SHA/check-runs?per_page=100" \
+              | python3 .github/scripts/forge.py checks)
+            [ "$state" = pending ] || break
+            sleep 30
+          done
+          case "$state" in
+            passed) ;;
+            failed) say "The CI failed on ${SHA:0:7}, so I won't merge. [The run]($RUN)"; exit 0;;
+            *) say "The CI didn't finish within an hour. Ask again once it has."; exit 0;;
+          esac
+          # --match-head-commit: nothing pushed since the request was checked
+          if gh pr merge "$PR" -R "$ORG/$REPO" --squash --admin --delete-branch \
+              --match-head-commit "$SHA"; then
+            say "Merged: the CI was green on ${SHA:0:7}. 🚀"
+          else
+            say "The CI was green, but merging failed (pushed to meanwhile?). [The run]($RUN)"
           fi

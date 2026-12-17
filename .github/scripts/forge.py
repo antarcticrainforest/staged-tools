@@ -7,6 +7,9 @@
     python .github/scripts/forge.py info tools/NAME KEY   # name, summary, maintainers
     python .github/scripts/forge.py command < TEXT        # a comment's bot command
     python .github/scripts/forge.py lock-changes < JSON   # pixi update --json, a table
+    python .github/scripts/forge.py template-only < PATHS # paths automerge refuses
+    python .github/scripts/forge.py checks < JSON         # check runs: passed/failed/…
+    python .github/scripts/forge.py ruleset APP_ID        # a tool repo's main ruleset
 
 The manifest itself is checked by ``freva-tool check``; this checks what
 freva-forge adds: the folder, ``forge.toml``, what may be in a tool.
@@ -42,7 +45,7 @@ RESERVED = frozenset(
 """Names of freva-forge's own repositories."""
 
 
-COMMANDS = ("rerender", "update", "check")
+COMMANDS = ("rerender", "update", "check", "automerge")
 """What the bot does when asked in a tool repository."""
 ASK = re.compile(
     r"@freva-forge-admin,?\s+please\s+(" + "|".join(COMMANDS) + r")\b", re.IGNORECASE
@@ -54,6 +57,20 @@ FORM = re.compile(
     re.IGNORECASE | re.MULTILINE,
 )
 """The answer in the issue form "Use a bot command"."""
+
+
+MERGEABLE = (
+    ".github/",
+    "LICENSE",
+    ".copier-answers.yml",
+    ".pre-commit-config.yaml",
+    ".gitignore",
+    "pixi.lock",
+)
+"""What a bot pull request may change and still be merged on request:
+the files the template owns, and the lock file. Not forge.toml (it names
+the maintainers), not the tool's code or manifest."""
+CHECK_OK = frozenset({"success", "neutral", "skipped"})
 
 
 class ForgeError(ValueError):
@@ -239,6 +256,69 @@ def lock_changes(report: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def not_mergeable(paths: Sequence[str]) -> List[str]:
+    """The paths automerge refuses (see ``MERGEABLE``)."""
+    return [
+        path
+        for path in paths
+        if not any(
+            path.startswith(allowed) if allowed.endswith("/") else path == allowed
+            for allowed in MERGEABLE
+        )
+    ]
+
+
+def checks_state(runs: Sequence[Dict[str, Any]]) -> str:
+    """``pending``, ``passed`` or ``failed`` for a commit's check runs
+    (``check_runs`` of the GitHub API); no runs yet is pending."""
+    if not runs or any(run.get("status") != "completed" for run in runs):
+        return "pending"
+    if all(run.get("conclusion") in CHECK_OK for run in runs):
+        return "passed"
+    return "failed"
+
+
+def ruleset(app_id: int) -> Dict[str, Any]:
+    """A tool repository's ruleset for main: changes by pull request with
+    an approval and a green CI, no force pushes, no deletion. The bot may
+    merge pull requests without the approval (``please automerge``, which
+    checks the CI itself); nobody pushes to main directly."""
+    return {
+        "name": "main",
+        "target": "branch",
+        "enforcement": "active",
+        "conditions": {"ref_name": {"include": ["~DEFAULT_BRANCH"], "exclude": []}},
+        "bypass_actors": [
+            {
+                "actor_id": app_id,
+                "actor_type": "Integration",
+                "bypass_mode": "pull_request",
+            }
+        ],
+        "rules": [
+            {"type": "deletion"},
+            {"type": "non_fast_forward"},
+            {
+                "type": "pull_request",
+                "parameters": {
+                    "required_approving_review_count": 1,
+                    "dismiss_stale_reviews_on_push": True,
+                    "require_code_owner_review": False,
+                    "require_last_push_approval": False,
+                    "required_review_thread_resolution": False,
+                },
+            },
+            {
+                "type": "required_status_checks",
+                "parameters": {
+                    "strict_required_status_checks_policy": False,
+                    "required_status_checks": [{"context": "Check and test"}],
+                },
+            },
+        ],
+    }
+
+
 def git_changed(base: str, head: str) -> List[str]:
     """Paths changed between two commits."""
     out = subprocess.run(
@@ -275,13 +355,21 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(info(Path(rest[0]), rest[1]))
         elif action == "command":
             print(command(sys.stdin.read()) or "")
+        elif action == "template-only":
+            refused = not_mergeable(sys.stdin.read().split())
+            print("\n".join(refused))
+            return 1 if refused else 0
+        elif action == "checks":
+            print(checks_state(json.loads(sys.stdin.read()).get("check_runs", [])))
+        elif action == "ruleset":
+            print(json.dumps(ruleset(int(rest[0]))))
         elif action == "lock-changes":
             text = sys.stdin.read().strip()
             print(lock_changes(json.loads(text) if text else {}))
         else:
             print(f"unknown command {action}", file=sys.stderr)
             return 2
-    except (ForgeError, IndexError) as error:
+    except (ForgeError, IndexError, ValueError) as error:
         print(f"::error::{error or 'missing arguments'}", file=sys.stderr)
         return 1
     return 0

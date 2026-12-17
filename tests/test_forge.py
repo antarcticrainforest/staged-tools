@@ -256,3 +256,97 @@ def test_main_reads_stdin(
     monkeypatch.setattr(sys, "stdin", io.StringIO(""))
     assert forge.main(["lock-changes"]) == 0
     assert capsys.readouterr().out == "update\nNo package changed.\n"
+
+
+def test_automerge_command() -> None:
+    assert forge.command("@freva-forge-admin, please automerge") == "automerge"
+
+
+def test_not_mergeable() -> None:
+    paths = [
+        ".github/workflows/ci.yml",
+        ".github/ISSUE_TEMPLATE/bot.yml",
+        "LICENSE",
+        ".copier-answers.yml",
+        "pixi.lock",
+        "forge.toml",
+        "src/main.py",
+        "freva-tool.toml",
+        "pixi.toml",
+        "LICENSE.txt",
+        ".githubx/evil",
+    ]
+    assert forge.not_mergeable(paths) == [
+        "forge.toml",
+        "src/main.py",
+        "freva-tool.toml",
+        "pixi.toml",
+        "LICENSE.txt",
+        ".githubx/evil",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("runs", "state"),
+    [
+        ([], "pending"),
+        ([{"status": "in_progress", "conclusion": None}], "pending"),
+        (
+            [
+                {"status": "completed", "conclusion": "success"},
+                {"status": "queued", "conclusion": None},
+            ],
+            "pending",
+        ),
+        (
+            [
+                {"status": "completed", "conclusion": "success"},
+                {"status": "completed", "conclusion": "skipped"},
+            ],
+            "passed",
+        ),
+        (
+            [
+                {"status": "completed", "conclusion": "success"},
+                {"status": "completed", "conclusion": "failure"},
+            ],
+            "failed",
+        ),
+        ([{"status": "completed", "conclusion": "cancelled"}], "failed"),
+    ],
+)
+def test_checks_state(runs: list[dict[str, object]], state: str) -> None:
+    assert forge.checks_state(runs) == state
+
+
+def test_ruleset() -> None:
+    rules = forge.ruleset(12345)
+    assert rules["bypass_actors"] == [
+        {"actor_id": 12345, "actor_type": "Integration", "bypass_mode": "pull_request"}
+    ]
+    kinds = [rule["type"] for rule in rules["rules"]]
+    assert kinds == [
+        "deletion",
+        "non_fast_forward",
+        "pull_request",
+        "required_status_checks",
+    ]
+
+
+def test_main_automerge_helpers(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import io
+
+    monkeypatch.setattr(sys, "stdin", io.StringIO("pixi.lock\n.github/x.yml\n"))
+    assert forge.main(["template-only"]) == 0
+    monkeypatch.setattr(sys, "stdin", io.StringIO("pixi.lock\nsrc/a.py\n"))
+    assert forge.main(["template-only"]) == 1
+    runs = '{"check_runs": [{"status": "completed", "conclusion": "success"}]}'
+    monkeypatch.setattr(sys, "stdin", io.StringIO(runs))
+    assert forge.main(["checks"]) == 0
+    assert forge.main(["ruleset", "7"]) == 0
+    assert forge.main(["ruleset", "seven"]) == 1
+    out = capsys.readouterr().out.splitlines()
+    assert out[:3] == ["", "src/a.py", "passed"]
+    assert json.loads(out[3])["bypass_actors"][0]["actor_id"] == 7

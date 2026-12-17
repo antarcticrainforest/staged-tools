@@ -62,11 +62,12 @@ jobs:
           TOOLS: ${{ steps.ready.outputs.tools }}
           TEMPLATE: gh:${{ github.repository_owner }}/tool-template
           BOT: ${{ steps.bot.outputs.app-slug }}[bot]
+          APP_ID: ${{ vars.FORGE_APP_ID }}
         run: |
           set -euo pipefail
           python3 -m pip install --quiet copier
           git config --global user.name "$BOT"
-          git config --global user.email "$BOT@users.noreply.github.com"
+          git config --global user.email "$(gh api "users/$BOT" --jq .id)+$BOT@users.noreply.github.com"
           work=$(mktemp -d)
           for name in $(echo "$TOOLS" | python3 -c 'import json,sys; print(" ".join(json.load(sys.stdin)))'); do
             tool="tools/$name"
@@ -90,18 +91,10 @@ jobs:
             for handle in $(python3 .github/scripts/forge.py info "$tool" maintainers); do
               gh api -X PUT "repos/$ORG/$name/collaborators/$handle" -f permission=maintain --silent
             done
-            # main: changes only by pull request with one approval, no force pushes
-            gh api -X POST "repos/$ORG/$name/rulesets" --input - --silent <<JSON
-          {"name": "main", "target": "branch", "enforcement": "active",
-           "conditions": {"ref_name": {"include": ["~DEFAULT_BRANCH"], "exclude": []}},
-           "rules": [{"type": "deletion"}, {"type": "non_fast_forward"},
-                     {"type": "pull_request", "parameters": {
-                        "required_approving_review_count": 1,
-                        "dismiss_stale_reviews_on_push": true,
-                        "require_code_owner_review": false,
-                        "require_last_push_approval": false,
-                        "required_review_thread_resolution": false}}]}
-          JSON
+            # main: by pull request with an approval and a green CI; the bot
+            # may merge its own on request (please automerge)
+            python3 .github/scripts/forge.py ruleset "$APP_ID" \
+              | gh api -X POST "repos/$ORG/$name/rulesets" --input - --silent
             git rm -rq "$tool"
             echo "Created https://github.com/$ORG/$name"
             echo "::endgroup::"
