@@ -177,6 +177,13 @@ def test_changed_in_git(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
             "@freva-forge-admin, please check\n@freva-forge-admin, please update",
             "check",
         ),
+        (
+            "@freva-forge-admin, please run a bot command\n### Command\n\nupdate\n\n"
+            "### Why (optional)\n\n_No response_",
+            "update",
+        ),
+        ("### Command\n\nupdate", None),
+        ("@freva-forge-admin, please run a bot command\n### Command\n\nupdates", None),
     ],
 )
 def test_command(text: str, expected: str | None) -> None:

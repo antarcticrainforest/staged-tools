@@ -49,6 +49,13 @@ ASK = re.compile(
 )
 
 
+FORM = re.compile(
+    r"^###\s*Command\s*\n+\s*(" + "|".join(COMMANDS) + r")\s*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+"""The answer in the issue form "Use a bot command"."""
+
+
 class ForgeError(ValueError):
     """A contribution breaks a rule."""
 
@@ -178,9 +185,16 @@ def info(tool: Path, key: str) -> str:
 
 def command(text: str) -> Optional[str]:
     """The first bot command in an issue or comment
-    (``@freva-forge-admin, please rerender``), if any."""
+    (``@freva-forge-admin, please rerender``), else the one picked in the
+    issue form (which mentions the bot in its title), if any."""
     found = ASK.search(text)
-    return found.group(1).lower() if found else None
+    if found:
+        return found.group(1).lower()
+    if "@freva-forge-admin" in text.lower():
+        picked = FORM.search(text)
+        if picked:
+            return picked.group(1).lower()
+    return None
 
 
 def _version(entry: Optional[Dict[str, Any]]) -> Optional[str]:

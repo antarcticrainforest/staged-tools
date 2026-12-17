@@ -71,8 +71,9 @@ your repository.
 
 ## 🤖 Asking the bot
 
-In an issue or a comment in a tool's repository, its maintainers and
-freva-forge's reviewers can write:
+In a tool's repository, its maintainers and freva-forge's reviewers can
+open an issue with the form "🤖 Use a bot command", or write in any issue
+or comment:
 
 | | |
 |---|---|
