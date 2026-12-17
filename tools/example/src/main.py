@@ -7,8 +7,10 @@ Freva runs this with the path of the job input (JSON) as last argument:
                     "input_files": ["/path/a.nc", ...]}}
 
 It writes its results into ``output_dir`` and lists them in
-``freva-results.json`` there. Print what the user should see; exit with 0
-when it worked.
+``freva-results.json`` there. Print what the user should see (they see it
+live); exit with 0 when it worked, anything else when it didn't.
+
+All of it, explained step by step: https://github.com/freva-forge/showcase
 """
 
 import json

@@ -30,6 +30,13 @@ pixi run -e test freva-tool try variable=tas \
 `pixi.toml` is the environment: add what the tool needs and commit
 `pixi.lock`. The code is in `src/`, the tests in `tests/`.
 
+## Want more?
+
+[showcase](https://github.com/freva-forge/showcase) is a tool to learn
+from: one parameter of every type, results with captions, warnings on
+stderr, and modes that make it fail, sleep, run out of memory or flood
+the log, all commented.
+
 ## Releasing
 
 Bump `version` in `freva-tool.toml`, then tag it: `git tag v0.2.0 && git push --tags`.

@@ -1,5 +1,10 @@
-# The manifest: what the tool is, how it runs, what it takes.
+# The manifest: what the tool is, how it runs, what it takes. A Freva
+# server reads only this file (it never runs your code to learn about the
+# tool): it shows the form, checks what users type, and starts the job.
 # Guide: https://freva-nextgen.readthedocs.io/en/latest/tools/writing/
+# Every parameter type, explained: https://github.com/freva-forge/showcase
+
+# `name` is how users call the tool; `version` must match the release tag.
 name = "example"
 version = "0.1.0"
 title = "Example: statistics along time"
@@ -12,12 +17,17 @@ error_hint = "Open an issue at https://github.com/freva-forge/example/issues"
 command = ["python", "src/main.py"]
 environment = { pixi = "default" }
 
+# What the job asks the HPC system's workload manager for.
 [run.resources]
 cpus = 1
 mem = "4G"
 time = "00:30:00"
 
-# An example: the files of one variable, found by the server's search.
+# Parameters: what users fill in.
+#
+# A databrowser parameter is a search facet. The server runs the search
+# and gives the tool the files it found, under the name in
+# `search_result` (here: input_files).
 [parameters.variable]
 type = "databrowser"
 search_key = "variable"
@@ -25,6 +35,7 @@ search_result = "input_files"
 mandatory = true
 help = "The variable to work on."
 
+# A string with choices is a drop-down.
 [parameters.operation]
 type = "string"
 choices = ["mean", "min", "max"]
