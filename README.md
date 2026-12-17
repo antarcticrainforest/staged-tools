@@ -81,6 +81,7 @@ or comment:
 | `@freva-forge-admin, please update` | rerender, and update `pixi.lock`; the changes are listed in the pull request |
 | `@freva-forge-admin, please check` | check the manifest and run the tests; the result comes as a comment |
 | `@freva-forge-admin, please automerge` | in a pull request the bot opened: merge it as soon as its CI is green |
+| `@freva-forge-admin, please rerender and automerge` | both at once: rerender, and merge that pull request once its CI is green |
 
 In an issue, the bot opens a pull request that closes it. In a pull
 request (from a branch of the tool's repository, not a fork), it pushes to
@@ -90,7 +91,8 @@ maintainers ask.
 `automerge` stands in for the review: the bot merges only its own pull
 requests, only if nobody else pushed to them, only if they change nothing
 but the template's files and `pixi.lock` (not `forge.toml`, not the code),
-and only once the CI passed on that very commit. Tool repositories'
+and only once the CI passed on that very commit. There is no "update and
+automerge": a new environment is for people to look at before it lands. Tool repositories'
 rulesets let the bot merge pull requests without an approval for this
 (`forge.py ruleset`); nobody, the bot included, pushes to `main`.
 

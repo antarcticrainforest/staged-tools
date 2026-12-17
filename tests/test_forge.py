@@ -258,8 +258,22 @@ def test_main_reads_stdin(
     assert capsys.readouterr().out == "update\nNo package changed.\n"
 
 
-def test_automerge_command() -> None:
-    assert forge.command("@freva-forge-admin, please automerge") == "automerge"
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("@freva-forge-admin, please automerge", "automerge"),
+        ("@freva-forge-admin, please rerender and automerge", "rerender-automerge"),
+        ("@freva-forge-admin, please Rerender  and\nautomerge", "rerender-automerge"),
+        ("@freva-forge-admin, please update and automerge", "update"),
+        (
+            "@freva-forge-admin, please run a bot command\n### Command\n\n"
+            "rerender and automerge\n",
+            "rerender-automerge",
+        ),
+    ],
+)
+def test_automerge_commands(text: str, expected: str) -> None:
+    assert forge.command(text) == expected
 
 
 def test_not_mergeable() -> None:

@@ -45,15 +45,23 @@ RESERVED = frozenset(
 """Names of freva-forge's own repositories."""
 
 
-COMMANDS = ("rerender", "update", "check", "automerge")
-"""What the bot does when asked in a tool repository."""
+COMMANDS = {
+    "rerender and automerge": "rerender-automerge",
+    "rerender": "rerender",
+    "update": "update",
+    "check": "check",
+    "automerge": "automerge",
+}
+"""What maintainers write after "please", and the bot's name for it
+(longest first: the regular expressions try them in this order)."""
+_PHRASES = "|".join(p.replace(" ", r"\s+") for p in COMMANDS)
 ASK = re.compile(
-    r"@freva-forge-admin,?\s+please\s+(" + "|".join(COMMANDS) + r")\b", re.IGNORECASE
+    r"@freva-forge-admin,?\s+please\s+(" + _PHRASES + r")\b", re.IGNORECASE
 )
 
 
 FORM = re.compile(
-    r"^###\s*Command\s*\n+\s*(" + "|".join(COMMANDS) + r")\s*$",
+    r"^###\s*Command\s*\n+\s*(" + _PHRASES + r")\s*$",
     re.IGNORECASE | re.MULTILINE,
 )
 """The answer in the issue form "Use a bot command"."""
@@ -205,13 +213,11 @@ def command(text: str) -> Optional[str]:
     (``@freva-forge-admin, please rerender``), else the one picked in the
     issue form (which mentions the bot in its title), if any."""
     found = ASK.search(text)
-    if found:
-        return found.group(1).lower()
-    if "@freva-forge-admin" in text.lower():
-        picked = FORM.search(text)
-        if picked:
-            return picked.group(1).lower()
-    return None
+    if not found and "@freva-forge-admin" in text.lower():
+        found = FORM.search(text)
+    if not found:
+        return None
+    return COMMANDS[" ".join(found.group(1).lower().split())]
 
 
 def _version(entry: Optional[Dict[str, Any]]) -> Optional[str]:

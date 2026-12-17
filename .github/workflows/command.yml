@@ -6,6 +6,9 @@
 #   check      freva-tool check and the tests; the result as a comment
 #   automerge  in a pull request the bot opened: merge it once its CI is
 #              green, if it changes only template files and pixi.lock
+#   rerender and automerge
+#              rerender, then automerge the pull request (never for update:
+#              a new environment is for people to look at)
 #
 # A tool repository's bot.yml only rings the bell: it starts this workflow
 # with the freva-forge-dispatch app, whose key every tool repository can
@@ -17,7 +20,7 @@
 #   request  (bot token)  reads and checks the request
 #   work     (no token)   runs copier, pixi, the tests; a patch and a summary
 #   answer   (bot token)  pushes the patch, opens the PR, comments
-#   merge    (bot token)  for automerge: waits for the CI, merges
+#   merge    (bot token)  for automerge: checks the PR, waits for its CI, merges
 name: Bot commands
 
 on:
@@ -47,7 +50,6 @@ jobs:
       command: ${{ steps.read.outputs.command }}
       branch: ${{ steps.read.outputs.branch }}
       pr: ${{ steps.read.outputs.pr }}
-      sha: ${{ steps.read.outputs.sha }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -69,7 +71,6 @@ jobs:
           REPO: ${{ inputs.repo }}
           ISSUE: ${{ inputs.issue }}
           COMMENT: ${{ inputs.comment }}
-          BOT: ${{ steps.bot.outputs.app-slug }}[bot]
         run: |
           set -euo pipefail
           [[ "$REPO" =~ ^[a-z0-9][a-z0-9_-]{0,63}$ ]] || { echo "::error::bad repo"; exit 1; }
@@ -116,27 +117,13 @@ jobs:
             fi
             branch=$(jq -r .head.ref <<<"$pull") pr="$ISSUE"
           fi
-          sha=""
-          if [ "$command" = automerge ]; then
-            refuse() {
-              gh issue comment "$ISSUE" -R "$ORG/$REPO" --body "I won't automerge this: $1"
-              exit 0
-            }
-            [ -n "$pr" ] || refuse "\`automerge\` works in a pull request I opened (rerender, update)."
-            [ "$(jq -r .user.login <<<"$pull")" = "$BOT" ] || refuse "I only merge pull requests I opened."
-            [ "$(jq -r .state <<<"$pull")" = open ] || refuse "it isn't open."
-            email="$(gh api "users/$BOT" --jq .id)+$BOT@users.noreply.github.com"
-            others=$(gh api --paginate "repos/$ORG/$REPO/pulls/$ISSUE/commits" \
-              --jq ".[] | select(.commit.author.email != \"$email\") | .sha")
-            [ -z "$others" ] || refuse "there are commits that aren't mine; a maintainer reviews and merges it."
-            gh api --paginate "repos/$ORG/$REPO/pulls/$ISSUE/files" --jq '.[].filename' > files
-            if ! refused=$(python3 .github/scripts/forge.py template-only < files); then
-              refuse "it changes $(echo "$refused" | sed 's/.*/`&`/' | paste -sd, - | sed 's/,/, /g'), not only template files and \`pixi.lock\`."
-            fi
-            sha=$(jq -r .head.sha <<<"$pull")
+          if [ "$command" = automerge ] && [ -z "$pr" ]; then
+            gh issue comment "$ISSUE" -R "$ORG/$REPO" --body \
+              "\`automerge\` works in a pull request I opened. For a new one, ask: \`@freva-forge-admin, please rerender and automerge\`."
+            exit 0
           fi
           echo "$author asks for: $command (on ${branch:-a new branch})"
-          { echo "command=$command"; echo "branch=$branch"; echo "pr=$pr"; echo "sha=$sha"; } >> "$GITHUB_OUTPUT"
+          { echo "command=$command"; echo "branch=$branch"; echo "pr=$pr"; } >> "$GITHUB_OUTPUT"
 
   work:
     name: Do it
@@ -167,7 +154,9 @@ jobs:
           git config --global user.name forge && git config --global user.email forge@localhost
 
       - name: Rerender
-        if: env.COMMAND == 'rerender' || env.COMMAND == 'update'
+        if: >-
+          env.COMMAND == 'rerender' || env.COMMAND == 'update'
+          || env.COMMAND == 'rerender-automerge'
         working-directory: tool
         run: |
           set -euo pipefail
@@ -217,6 +206,8 @@ jobs:
       always() && needs.request.outputs.command != ''
       && needs.request.outputs.command != 'automerge'
     runs-on: ubuntu-latest
+    outputs:
+      pr: ${{ steps.push.outputs.pr }}
     steps:
       - uses: actions/download-artifact@v8
         continue-on-error: true
@@ -233,6 +224,7 @@ jobs:
           owner: ${{ github.repository_owner }}
 
       - name: Push, open, comment
+        id: push
         env:
           GH_TOKEN: ${{ steps.bot.outputs.token }}
           ORG: ${{ github.repository_owner }}
@@ -266,13 +258,14 @@ jobs:
           git checkout -q -B "$target"
           git apply --index --binary ../out/changes.patch
           case "$COMMAND" in
-            rerender) message="Rerender from freva-forge/tool-template" title="Rerender";;
+            rerender|rerender-automerge) message="Rerender from freva-forge/tool-template" title="Rerender";;
             update) message="Rerender and update the environment" title="Update the template and the environment";;
           esac
           git commit -q -m "$message" -m "Asked for in #$ISSUE."
           if [ -n "$PR" ]; then
             git push -q origin "$target"
             { echo "Done: $message, pushed to this pull request."; echo; cat ../out/summary.md; } | say
+            number=$PR
           else
             git push -q -f origin "$target"
             body=$(printf '%s\n\nAsked for in #%s. [The run](%s)\n\nCloses #%s' \
@@ -282,13 +275,19 @@ jobs:
               url=$(gh pr create -R "$ORG/$REPO" --head "$target" --base main --title "$title" \
                 --body "$body")
             fi
+            number=$(gh pr view "$url" --json number --jq .number)
             echo "Here you go: $url" | say
+          fi
+          if [ "$COMMAND" = rerender-automerge ]; then
+            echo "pr=$number" >> "$GITHUB_OUTPUT"
           fi
 
   merge:
     name: Merge when green
-    needs: request
-    if: needs.request.outputs.command == 'automerge' && needs.request.outputs.sha != ''
+    needs: [request, answer]
+    if: >-
+      always() && (needs.request.outputs.command == 'automerge'
+      || needs.answer.outputs.pr != '')
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
@@ -304,17 +303,30 @@ jobs:
           private-key: ${{ secrets.FORGE_APP_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
 
-      - name: Wait for the CI, then merge
+      - name: Check the pull request, wait for the CI, merge
         env:
           GH_TOKEN: ${{ steps.bot.outputs.token }}
           ORG: ${{ github.repository_owner }}
           REPO: ${{ inputs.repo }}
-          PR: ${{ needs.request.outputs.pr }}
-          SHA: ${{ needs.request.outputs.sha }}
+          PR: ${{ needs.answer.outputs.pr || needs.request.outputs.pr }}
+          BOT: ${{ steps.bot.outputs.app-slug }}[bot]
           RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
           say() { gh issue comment "$PR" -R "$ORG/$REPO" --body "$1"; }
+          refuse() { say "I won't automerge this: $1"; exit 0; }
+          pull=$(gh api "repos/$ORG/$REPO/pulls/$PR")
+          [ "$(jq -r .user.login <<<"$pull")" = "$BOT" ] || refuse "I only merge pull requests I opened."
+          [ "$(jq -r .state <<<"$pull")" = open ] || refuse "it isn't open."
+          email="$(gh api "users/$BOT" --jq .id)+$BOT@users.noreply.github.com"
+          others=$(gh api --paginate "repos/$ORG/$REPO/pulls/$PR/commits" \
+            --jq ".[] | select(.commit.author.email != \"$email\") | .sha")
+          [ -z "$others" ] || refuse "there are commits that aren't mine; a maintainer reviews and merges it."
+          gh api --paginate "repos/$ORG/$REPO/pulls/$PR/files" --jq '.[].filename' > files
+          if ! refused=$(python3 .github/scripts/forge.py template-only < files); then
+            refuse "it changes $(echo "$refused" | sed 's/.*/`&`/' | paste -sd, - | sed 's/,/, /g'), not only template files and \`pixi.lock\`."
+          fi
+          SHA=$(jq -r .head.sha <<<"$pull")
           state=pending
           for _ in $(seq 120); do
             state=$(gh api "repos/$ORG/$REPO/commits/$SHA/check-runs?per_page=100" \
@@ -327,7 +339,7 @@ jobs:
             failed) say "The CI failed on ${SHA:0:7}, so I won't merge. [The run]($RUN)"; exit 0;;
             *) say "The CI didn't finish within an hour. Ask again once it has."; exit 0;;
           esac
-          # --match-head-commit: nothing pushed since the request was checked
+          # --match-head-commit: nothing pushed since the checks above
           if gh pr merge "$PR" -R "$ORG/$REPO" --squash --admin --delete-branch \
               --match-head-commit "$SHA"; then
             say "Merged: the CI was green on ${SHA:0:7}. 🚀"
