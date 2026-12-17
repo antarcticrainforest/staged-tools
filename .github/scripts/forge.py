@@ -10,9 +10,10 @@
     python .github/scripts/forge.py template-only < PATHS # paths automerge refuses
     python .github/scripts/forge.py checks < JSON         # check runs: passed/failed/…
     python .github/scripts/forge.py ruleset APP_ID        # a tool repo's main ruleset
+    python .github/scripts/forge.py plan KIND < JSON      # what migrate.yml does where
 
 The manifest itself is checked by ``freva-tool check``; this checks what
-freva-forge adds: the folder, ``forge.toml``, what may be in a tool.
+freva-forge adds: the folder, ``.freva-forge.toml``, what may be in a tool.
 """
 
 import json
@@ -34,10 +35,10 @@ LICENSES: Dict[str, str] = {
     "Apache-2.0": "apache-2.0",
     "GPL-3.0-or-later": "gpl-3.0",
 }
-"""SPDX names in forge.toml, and the template's keys for them."""
+"""SPDX names in .freva-forge.toml, and the template's keys for them."""
 FROM_TEMPLATE = (".github", "LICENSE", ".copier-answers.yml", ".pre-commit-config.yaml")
 """What a contribution can't bring: the template makes it."""
-REQUIRED = ("freva-tool.toml", "forge.toml", "pixi.toml", "tests")
+REQUIRED = ("freva-tool.toml", ".freva-forge.toml", "pixi.toml", "tests")
 MAX_FILE_BYTES = 1024 * 1024
 RESERVED = frozenset(
     {".github", "staged-tools", "tool-template", "sample-data", EXAMPLE}
@@ -76,9 +77,23 @@ MERGEABLE = (
     "pixi.lock",
 )
 """What a bot pull request may change and still be merged on request:
-the files the template owns, and the lock file. Not forge.toml (it names
+the files the template owns, and the lock file. Not .freva-forge.toml (it names
 the maintainers), not the tool's code or manifest."""
 CHECK_OK = frozenset({"success", "neutral", "skipped"})
+BOT_DEFAULTS: Dict[str, Any] = {
+    "rerender": "auto",
+    "automerge": False,
+    "update": "request",
+}
+"""A tool's ``[bot]`` table when it says nothing: template changes come as
+pull requests by themselves, but nobody merges them but the maintainers,
+and the environment changes only when asked."""
+BOT_CHOICES: Dict[str, tuple[str, ...]] = {
+    "rerender": ("auto", "request"),
+    "update": ("request", "weekly"),
+}
+KINDS = ("rerender", "update")
+"""What migrate.yml does: rerender after a template change, the weekly update."""
 
 
 class ForgeError(ValueError):
@@ -106,17 +121,63 @@ def load_toml(path: Path) -> Dict[str, Any]:
 
 
 def forge_record(tool: Path) -> Dict[str, Any]:
-    """``forge.toml``, checked: maintainers and a licence."""
-    record = load_toml(tool / "forge.toml")
+    """``.freva-forge.toml``, checked: maintainers and a licence."""
+    record = load_toml(tool / ".freva-forge.toml")
     maintainers = record.get("maintainers")
     if not isinstance(maintainers, list) or not maintainers:
-        raise ForgeError('forge.toml: maintainers = ["your-github-handle", ...]')
+        raise ForgeError('.freva-forge.toml: maintainers = ["your-github-handle", ...]')
     bad = [m for m in maintainers if not isinstance(m, str) or not HANDLE.match(m)]
     if bad:
-        raise ForgeError(f"forge.toml: not GitHub handles: {bad}")
+        raise ForgeError(f".freva-forge.toml: not GitHub handles: {bad}")
     if record.get("license") not in LICENSES:
-        raise ForgeError(f"forge.toml: license must be one of {', '.join(LICENSES)}")
+        raise ForgeError(
+            f".freva-forge.toml: license must be one of {', '.join(LICENSES)}"
+        )
+    bot_settings(record)
     return record
+
+
+def bot_settings(record: Dict[str, Any]) -> Dict[str, Any]:
+    """The ``[bot]`` table of a ``.freva-forge.toml``, checked, with the defaults."""
+    table = record.get("bot", {})
+    if not isinstance(table, dict):
+        raise ForgeError(".freva-forge.toml: [bot] must be a table")
+    unknown = sorted(set(table) - set(BOT_DEFAULTS))
+    if unknown:
+        raise ForgeError(
+            f".freva-forge.toml: unknown [bot] settings: {', '.join(unknown)}"
+        )
+    settings = {**BOT_DEFAULTS, **table}
+    for key, choices in BOT_CHOICES.items():
+        if settings[key] not in choices:
+            raise ForgeError(
+                f'.freva-forge.toml: [bot] {key} = "{'" or "'.join(choices)}"'
+            )
+    if not isinstance(settings["automerge"], bool):
+        raise ForgeError(".freva-forge.toml: [bot] automerge = true or false")
+    return settings
+
+
+def plan(kind: str, records: Dict[str, str]) -> tuple[List[Dict[str, str]], List[str]]:
+    """What to do in which tool for ``kind`` (see ``KINDS``), from each
+    tool's ``.freva-forge.toml`` text; and the tools whose .freva-forge.toml is broken
+    (left alone)."""
+    if kind not in KINDS:
+        raise ForgeError(f"kind: one of {', '.join(KINDS)}")
+    jobs: List[Dict[str, str]] = []
+    broken: List[str] = []
+    for name, text in sorted(records.items()):
+        try:
+            settings = bot_settings(tomllib.loads(text))
+        except (tomllib.TOMLDecodeError, ForgeError):
+            broken.append(name)
+            continue
+        if kind == "rerender" and settings["rerender"] == "auto":
+            command = "rerender-automerge" if settings["automerge"] else "rerender"
+            jobs.append({"repo": name, "command": command})
+        elif kind == "update" and settings["update"] == "weekly":
+            jobs.append({"repo": name, "command": "update"})
+    return jobs, broken
 
 
 def validate(tool: Path) -> List[str]:
@@ -367,6 +428,14 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 1 if refused else 0
         elif action == "checks":
             print(checks_state(json.loads(sys.stdin.read()).get("check_runs", [])))
+        elif action == "plan":
+            jobs, broken = plan(rest[0], json.loads(sys.stdin.read() or "{}"))
+            for name in broken:
+                print(
+                    f"::warning::{name}: .freva-forge.toml is broken, left alone",
+                    file=sys.stderr,
+                )
+            print(json.dumps(jobs))
         elif action == "ruleset":
             print(json.dumps(ruleset(int(rest[0]))))
         elif action == "lock-changes":

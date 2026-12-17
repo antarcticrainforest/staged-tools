@@ -1,0 +1,276 @@
+# What the bot does in one tool repository; called by command.yml (on
+# request) and migrate.yml (after template changes, weekly updates). The
+# caller has checked who asked and what may be done.
+#
+# The tool's code never runs next to the bot's token:
+#   work     (no token)   runs copier, pixi, the tests; a patch and a summary
+#   answer   (bot token)  pushes the patch, opens the PR, comments
+#   merge    (bot token)  for automerge: checks the PR, waits for its CI, merges
+name: Tool job
+
+on:
+  workflow_call:
+    inputs:
+      repo:
+        type: string
+        required: true
+      command:
+        description: "rerender, rerender-automerge, update, check, automerge"
+        type: string
+        required: true
+      branch:
+        description: "Push to this branch (a pull request's); default: a new one"
+        type: string
+        default: ""
+      pr:
+        description: "The pull request of that branch"
+        type: string
+        default: ""
+      issue:
+        description: "Where the request came from; 0: none (a migration)"
+        type: string
+        default: "0"
+      reason:
+        description: "Why, for commits and pull requests without an issue"
+        type: string
+        default: ""
+    secrets:
+      FORGE_APP_PRIVATE_KEY:
+        required: true
+
+permissions: {}
+
+jobs:
+  work:
+    name: Do it
+    if: inputs.command != 'automerge'
+    runs-on: ubuntu-latest
+    permissions: {}
+    env:
+      COMMAND: ${{ inputs.command }}
+      URL: https://github.com/${{ github.repository_owner }}/${{ inputs.repo }}.git
+      BRANCH: ${{ inputs.branch }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          path: forge
+
+      - uses: prefix-dev/setup-pixi@v0.11.3
+        with:
+          run-install: false
+          cache: false
+
+      - name: The tool
+        run: |
+          set -euo pipefail
+          git clone -q ${BRANCH:+--branch "$BRANCH"} "$URL" tool
+          echo "BASE=$(git -C tool rev-parse HEAD)" >> "$GITHUB_ENV"
+          python3 -m pip install --quiet copier
+          git config --global user.name forge && git config --global user.email forge@localhost
+
+      - name: Rerender
+        if: >-
+          env.COMMAND == 'rerender' || env.COMMAND == 'update'
+          || env.COMMAND == 'rerender-automerge'
+        working-directory: tool
+        run: |
+          set -euo pipefail
+          # forge.toml was renamed .freva-forge.toml, which is the tool's own
+          # (never updated): move it first, or copier replaces it with a fresh
+          # one. Needed until every tool has been rerendered once.
+          if [ -f forge.toml ] && [ ! -e .freva-forge.toml ]; then
+            git mv forge.toml .freva-forge.toml
+            git commit -qm "forge.toml is now .freva-forge.toml"
+          fi
+          copier update --trust --defaults --conflict inline
+          echo "Brought the files that follow [the template](https://github.com/${{ github.repository_owner }}/tool-template) up to date." >> ../summary.md
+
+      - name: Update the environment
+        if: env.COMMAND == 'update'
+        working-directory: tool
+        run: |
+          set -euo pipefail
+          if [ -f pixi.lock ]; then pixi update --json > ../lock.json; else pixi lock; echo '{}' > ../lock.json; fi
+          { echo; echo "### The environment"; echo
+            python3 ../forge/.github/scripts/forge.py lock-changes < ../lock.json; } >> ../summary.md
+
+      - name: Check and test
+        if: env.COMMAND == 'check'
+        working-directory: tool
+        run: |
+          set -uo pipefail
+          outcome=passed
+          pixi run -e test check 2>&1 | tee ../check.log || outcome=failed
+          if [ "$outcome" = passed ]; then
+            { pixi run sample-data && pixi run -e test test; } 2>&1 | tee -a ../check.log || outcome=failed
+          fi
+          { echo "### Check and tests: $outcome"; echo; echo '<details><summary>The end of the log</summary>'; echo
+            echo '```'; tail -n 40 ../check.log; echo '```'; echo '</details>'; } >> ../summary.md
+
+      - name: The changes
+        if: always()
+        run: |
+          cd tool && git add -A && git diff --cached --binary "$BASE" > ../changes.patch || true
+          cd .. && mkdir -p out && cp summary.md changes.patch out/ 2>/dev/null || true
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: result-${{ inputs.repo }}
+          path: out/
+          if-no-files-found: ignore
+          retention-days: 3
+
+  answer:
+    name: Answer
+    needs: work
+    if: always() && inputs.command != 'automerge'
+    runs-on: ubuntu-latest
+    outputs:
+      pr: ${{ steps.push.outputs.pr }}
+    steps:
+      - uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: result-${{ inputs.repo }}
+          path: out
+
+      - name: The bot's token
+        id: bot
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ vars.FORGE_APP_ID }}
+          private-key: ${{ secrets.FORGE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+
+      - name: Push, open, comment
+        id: push
+        env:
+          GH_TOKEN: ${{ steps.bot.outputs.token }}
+          ORG: ${{ github.repository_owner }}
+          REPO: ${{ inputs.repo }}
+          ISSUE: ${{ inputs.issue }}
+          COMMAND: ${{ inputs.command }}
+          BRANCH: ${{ inputs.branch }}
+          PR: ${{ inputs.pr }}
+          WORKED: ${{ needs.work.result }}
+          BOT: ${{ steps.bot.outputs.app-slug }}[bot]
+          REASON: ${{ inputs.reason }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          # comments go to the request; a migration (no issue) has none
+          say() { if [ "$ISSUE" != 0 ]; then gh issue comment "$ISSUE" -R "$ORG/$REPO" --body-file -; else cat >/dev/null; fi; }
+          if [ "$WORKED" != success ]; then
+            echo "I tried to $COMMAND, but it failed: see [the log]($RUN)." | say
+            [ "$ISSUE" != 0 ] || exit 1
+            exit 0
+          fi
+          touch out/summary.md out/changes.patch
+          if [ "$COMMAND" = check ]; then
+            { cat out/summary.md; echo; echo "[The run]($RUN)"; } | say; exit 0
+          fi
+          if [ ! -s out/changes.patch ]; then
+            echo "Everything is up to date already, nothing to $COMMAND." | say; exit 0
+          fi
+          git config --global user.name "$BOT"
+          git config --global user.email "$(gh api "users/$BOT" --jq .id)+$BOT@users.noreply.github.com"
+          git clone -q ${BRANCH:+--branch "$BRANCH"} \
+            "https://x-access-token:$GH_TOKEN@github.com/$ORG/$REPO.git" tool
+          cd tool
+          # a migration keeps one pull request per kind, updated in place
+          if [ "$ISSUE" = 0 ]; then default=forge/${COMMAND%-automerge}; else default=forge/$COMMAND-$ISSUE; fi
+          target=${BRANCH:-$default}
+          git checkout -q -B "$target"
+          git apply --index --binary ../out/changes.patch
+          case "$COMMAND" in
+            rerender|rerender-automerge) message="Rerender from freva-forge/tool-template" title="Rerender";;
+            update) message="Rerender and update the environment" title="Update the template and the environment";;
+          esac
+          if [ "$ISSUE" = 0 ]; then why=$REASON; else why="Asked for in #$ISSUE."; fi
+          git commit -q -m "$message" -m "$why"
+          if [ -n "$PR" ]; then
+            git push -q origin "$target"
+            { echo "Done: $message, pushed to this pull request."; echo; cat ../out/summary.md; } | say
+            number=$PR
+          else
+            git push -q -f origin "$target"
+            body=$(printf '%s\n\n%s [The run](%s)' "$(cat ../out/summary.md)" "$why" "$RUN")
+            if [ "$ISSUE" != 0 ]; then body=$(printf '%s\n\nCloses #%s' "$body" "$ISSUE"); fi
+            url=$(gh pr list -R "$ORG/$REPO" --head "$target" --json url --jq '.[0].url')
+            if [ -z "$url" ]; then
+              url=$(gh pr create -R "$ORG/$REPO" --head "$target" --base main --title "$title" \
+                --body "$body")
+            fi
+            number=$(gh pr view "$url" --json number --jq .number)
+            echo "Here you go: $url" | say
+          fi
+          if [ "$COMMAND" = rerender-automerge ]; then
+            echo "pr=$number" >> "$GITHUB_OUTPUT"
+          fi
+
+  merge:
+    name: Merge when green
+    needs: answer
+    if: >-
+      always() && (inputs.command == 'automerge'
+      || needs.answer.outputs.pr != '')
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: The bot's token
+        id: bot
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ vars.FORGE_APP_ID }}
+          private-key: ${{ secrets.FORGE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+
+      - name: Check the pull request, wait for the CI, merge
+        env:
+          GH_TOKEN: ${{ steps.bot.outputs.token }}
+          ORG: ${{ github.repository_owner }}
+          REPO: ${{ inputs.repo }}
+          PR: ${{ needs.answer.outputs.pr || inputs.pr }}
+          BOT: ${{ steps.bot.outputs.app-slug }}[bot]
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          say() { gh issue comment "$PR" -R "$ORG/$REPO" --body "$1"; }
+          refuse() { say "I won't automerge this: $1"; exit 0; }
+          pull=$(gh api "repos/$ORG/$REPO/pulls/$PR")
+          [ "$(jq -r .user.login <<<"$pull")" = "$BOT" ] || refuse "I only merge pull requests I opened."
+          [ "$(jq -r .state <<<"$pull")" = open ] || refuse "it isn't open."
+          email="$(gh api "users/$BOT" --jq .id)+$BOT@users.noreply.github.com"
+          others=$(gh api --paginate "repos/$ORG/$REPO/pulls/$PR/commits" \
+            --jq ".[] | select(.commit.author.email != \"$email\") | .sha")
+          [ -z "$others" ] || refuse "there are commits that aren't mine; a maintainer reviews and merges it."
+          gh api --paginate "repos/$ORG/$REPO/pulls/$PR/files" --jq '.[].filename' > files
+          if ! refused=$(python3 .github/scripts/forge.py template-only < files); then
+            refuse "it changes $(echo "$refused" | sed 's/.*/`&`/' | paste -sd, - | sed 's/,/, /g'), not only template files and \`pixi.lock\`."
+          fi
+          SHA=$(jq -r .head.sha <<<"$pull")
+          state=pending
+          for _ in $(seq 120); do
+            state=$(gh api "repos/$ORG/$REPO/commits/$SHA/check-runs?per_page=100" \
+              | python3 .github/scripts/forge.py checks)
+            [ "$state" = pending ] || break
+            sleep 30
+          done
+          case "$state" in
+            passed) ;;
+            failed) say "The CI failed on ${SHA:0:7}, so I won't merge. [The run]($RUN)"; exit 0;;
+            *) say "The CI didn't finish within an hour. Ask again once it has."; exit 0;;
+          esac
+          # --match-head-commit: nothing pushed since the checks above
+          if gh pr merge "$PR" -R "$ORG/$REPO" --squash --admin --delete-branch \
+              --match-head-commit "$SHA"; then
+            say "Merged: the CI was green on ${SHA:0:7}. 🚀"
+          else
+            say "The CI was green, but merging failed (pushed to meanwhile?). [The run]($RUN)"
+          fi

@@ -1,6 +1,7 @@
 """The decisions of staged-tools' workflows (.github/scripts/forge.py)."""
 
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -79,12 +80,12 @@ def test_rules(tmp_path: Path) -> None:
         ('maintainers = []\nlicense = "MIT"\n', "maintainers"),
         ('maintainers = ["not a handle"]\nlicense = "MIT"\n', "not GitHub handles"),
         ('maintainers = ["jane"]\nlicense = "WTFPL"\n', "license must be"),
-        ("maintainers = [\n", "forge.toml"),
+        ("maintainers = [\n", ".freva-forge.toml"),
     ],
 )
 def test_forge_record(tmp_path: Path, record: str, message: str) -> None:
     target = tool(tmp_path)
-    (target / "forge.toml").write_text(record)
+    (target / ".freva-forge.toml").write_text(record)
     assert any(message in p for p in forge.validate(target))
 
 
@@ -98,7 +99,7 @@ def test_ready(tmp_path: Path) -> None:
 
 def test_answers(tmp_path: Path) -> None:
     target = tool(tmp_path)
-    (target / "forge.toml").write_text(
+    (target / ".freva-forge.toml").write_text(
         'maintainers = ["jane-doe", "bob"]\nlicense = "GPL-3.0-or-later"\n'
     )
     args = forge.answers(target)
@@ -139,7 +140,7 @@ def test_main(
     assert forge.main(["answers", str(EXAMPLE)]) == 0
     assert "--data" in capsys.readouterr().out
     target = tool(tmp_path)
-    (target / "forge.toml").unlink()
+    (target / ".freva-forge.toml").unlink()
     assert forge.main(["validate", str(target)]) == 1
     assert "::error" in capsys.readouterr().err
     monkeypatch.chdir(tmp_path)
@@ -283,7 +284,7 @@ def test_not_mergeable() -> None:
         "LICENSE",
         ".copier-answers.yml",
         "pixi.lock",
-        "forge.toml",
+        ".freva-forge.toml",
         "src/main.py",
         "freva-tool.toml",
         "pixi.toml",
@@ -291,7 +292,7 @@ def test_not_mergeable() -> None:
         ".githubx/evil",
     ]
     assert forge.not_mergeable(paths) == [
-        "forge.toml",
+        ".freva-forge.toml",
         "src/main.py",
         "freva-tool.toml",
         "pixi.toml",
@@ -364,3 +365,65 @@ def test_main_automerge_helpers(
     out = capsys.readouterr().out.splitlines()
     assert out[:3] == ["", "src/a.py", "passed"]
     assert json.loads(out[3])["bypass_actors"][0]["actor_id"] == 7
+
+
+def test_bot_settings() -> None:
+    assert forge.bot_settings({}) == forge.BOT_DEFAULTS
+    settings = forge.bot_settings({"bot": {"automerge": True, "update": "weekly"}})
+    assert settings == {"rerender": "auto", "automerge": True, "update": "weekly"}
+
+
+@pytest.mark.parametrize(
+    ("table", "message"),
+    [
+        ("bot = 1", "must be a table"),
+        ("[bot]\nautomerge = 'yes'", "automerge = true or false"),
+        ("[bot]\nupdate = 'daily'", '"request" or "weekly"'),
+        ("[bot]\nrerender = 'never'", '"auto" or "request"'),
+        ("[bot]\nmerge = true", "unknown [bot] settings: merge"),
+    ],
+)
+def test_bad_bot_settings(tmp_path: Path, table: str, message: str) -> None:
+    import tomllib
+
+    with pytest.raises(forge.ForgeError, match=re.escape(message)):
+        forge.bot_settings(tomllib.loads(table))
+    folder = tool(tmp_path)
+    record = (folder / ".freva-forge.toml").read_text()
+    (folder / ".freva-forge.toml").write_text(record.split("[bot]")[0] + table + "\n")
+    assert any(message in problem for problem in forge.validate(folder))
+
+
+def test_plan() -> None:
+    records = {
+        "plain": 'maintainers = ["a"]\nlicense = "MIT"\n',
+        "eager": '[bot]\nautomerge = true\nupdate = "weekly"\n',
+        "quiet": '[bot]\nrerender = "request"\nupdate = "weekly"\n',
+        "broken": "[bot\n",
+        "odd": '[bot]\nupdate = "hourly"\n',
+    }
+    jobs, broken = forge.plan("rerender", records)
+    assert jobs == [
+        {"repo": "eager", "command": "rerender-automerge"},
+        {"repo": "plain", "command": "rerender"},
+    ]
+    assert broken == ["broken", "odd"]
+    jobs, _ = forge.plan("update", records)
+    assert jobs == [
+        {"repo": "eager", "command": "update"},
+        {"repo": "quiet", "command": "update"},
+    ]
+    with pytest.raises(forge.ForgeError):
+        forge.plan("delete", records)
+
+
+def test_main_plan(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import io
+
+    monkeypatch.setattr(
+        sys, "stdin", io.StringIO('{"a": "[bot]\\nupdate = \\"weekly\\""}')
+    )
+    assert forge.main(["plan", "update"]) == 0
+    assert json.loads(capsys.readouterr().out) == [{"repo": "a", "command": "update"}]

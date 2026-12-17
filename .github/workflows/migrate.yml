@@ -1,0 +1,109 @@
+# What the bot does in every tool by itself, as each tool's .freva-forge.toml
+# [bot] table allows (see tools/example/.freva-forge.toml):
+#
+#   rerender  after a change to freva-forge/tool-template (its workflow
+#             starts this one): a rerender pull request in every tool with
+#             rerender = "auto", merged when green where automerge = true
+#   update    weekly: a pixi update pull request in every tool with
+#             update = "weekly"; never merged by the bot
+#
+# Each kind keeps one pull request per tool (forge/rerender, forge/update),
+# updated in place. tool-template starts this with freva-forge-dispatch,
+# whose key every tool repository can read: so it can only ask for a
+# rerender, and the plan comes from the tools' own .freva-forge.toml.
+name: Migrations
+
+on:
+  workflow_dispatch:
+    inputs:
+      kind:
+        description: "rerender or update"
+        required: true
+        default: rerender
+      only:
+        description: "Only this tool (default: all)"
+        required: false
+  schedule:
+    - cron: "23 3 * * 1"  # Mondays: the weekly update
+
+permissions: {}
+
+concurrency:
+  group: migrate-${{ inputs.kind || 'update' }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: Which tools
+    runs-on: ubuntu-latest
+    outputs:
+      jobs: ${{ steps.plan.outputs.jobs }}
+      reason: ${{ steps.plan.outputs.reason }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: The bot's token
+        id: bot
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ vars.FORGE_APP_ID }}
+          private-key: ${{ secrets.FORGE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+
+      - name: Plan
+        id: plan
+        env:
+          GH_TOKEN: ${{ steps.bot.outputs.token }}
+          ORG: ${{ github.repository_owner }}
+          KIND: ${{ inputs.kind || 'update' }}
+          ONLY: ${{ inputs.only }}
+          EVENT: ${{ github.event_name }}
+          ACTOR: ${{ github.triggering_actor }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = workflow_dispatch ] && [[ "$ACTOR" == *"[bot]" ]] && [ "$KIND" != rerender ]; then
+            echo "::error::$ACTOR may only ask for a rerender"; exit 1
+          fi
+          if [ -n "$ONLY" ] && ! [[ "$ONLY" =~ ^[a-z0-9][a-z0-9_-]{0,63}$ ]]; then
+            echo "::error::bad tool name"; exit 1
+          fi
+          if [ -n "$ONLY" ]; then names=$ONLY; else
+            names=$(gh api --paginate "orgs/$ORG/repos" \
+              --jq '.[] | select(.archived | not) | select(.topics | index("freva-tool")) | .name')
+          fi
+          echo '{}' > records.json
+          for name in $names; do
+            # forge.toml: its name before the rename, until the tool's next rerender
+            text=$( { gh api "repos/$ORG/$name/contents/.freva-forge.toml" --jq .content 2>/dev/null \
+              || gh api "repos/$ORG/$name/contents/forge.toml" --jq .content 2>/dev/null; } | base64 -d || true)
+            jq --arg name "$name" --arg text "$text" '. + {($name): $text}' records.json > next.json
+            mv next.json records.json
+          done
+          jobs=$(python3 .github/scripts/forge.py plan "$KIND" < records.json)
+          if [ "$KIND" = rerender ]; then
+            sha=$(gh api "repos/$ORG/tool-template/commits/main" --jq .sha)
+            reason="The template changed: https://github.com/$ORG/tool-template/commit/$sha"
+          else
+            reason="The weekly update (update = \"weekly\" in .freva-forge.toml)."
+          fi
+          echo "Plan: $jobs"
+          { echo "jobs=$jobs"; echo "reason=$reason"; } >> "$GITHUB_OUTPUT"
+
+  run:
+    name: ${{ matrix.repo }}
+    needs: plan
+    if: needs.plan.outputs.jobs != '[]'
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.jobs) }}
+    uses: ./.github/workflows/tool-job.yml
+    with:
+      repo: ${{ matrix.repo }}
+      command: ${{ matrix.command }}
+      reason: ${{ needs.plan.outputs.reason }}
+    secrets:
+      FORGE_APP_PRIVATE_KEY: ${{ secrets.FORGE_APP_PRIVATE_KEY }}
