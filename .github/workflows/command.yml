@@ -1,0 +1,260 @@
+# The bot's commands in tool repositories, conda-forge style: in an issue
+# or a comment there, "@freva-forge-admin, please <command>":
+#
+#   rerender   copier update from freva-forge/tool-template
+#   update     rerender, then pixi update (the changes in the PR text)
+#   check      freva-tool check and the tests; the result as a comment
+#
+# A tool repository's bot.yml only rings the bell: it starts this workflow
+# with the freva-forge-dispatch app, whose key every tool repository can
+# read. So nothing here trusts the inputs: the request is read from GitHub
+# again, the repository must be a freva-forge tool, and the author its
+# maintainer or a reviewer.
+#
+# Three jobs, so the tool's code never runs next to the bot's token:
+#   request  (bot token)  reads and checks the request
+#   work     (no token)   runs copier, pixi, the tests; a patch and a summary
+#   answer   (bot token)  pushes the patch, opens the PR, comments
+name: Bot commands
+
+on:
+  workflow_dispatch:
+    inputs:
+      repo:
+        description: "The tool repository (name only)"
+        required: true
+      issue:
+        description: "The issue or pull request number"
+        required: true
+      comment:
+        description: "The comment id (0: the issue's own text)"
+        required: true
+
+permissions: {}
+
+concurrency:
+  group: command-${{ inputs.repo }}
+  cancel-in-progress: false
+
+jobs:
+  request:
+    name: Read the request
+    runs-on: ubuntu-latest
+    outputs:
+      command: ${{ steps.read.outputs.command }}
+      branch: ${{ steps.read.outputs.branch }}
+      pr: ${{ steps.read.outputs.pr }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: The bot's token
+        id: bot
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ vars.FORGE_APP_ID }}
+          private-key: ${{ secrets.FORGE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+
+      - name: Read and check it
+        id: read
+        env:
+          GH_TOKEN: ${{ steps.bot.outputs.token }}
+          ORG: ${{ github.repository_owner }}
+          REPO: ${{ inputs.repo }}
+          ISSUE: ${{ inputs.issue }}
+          COMMENT: ${{ inputs.comment }}
+        run: |
+          set -euo pipefail
+          [[ "$REPO" =~ ^[a-z0-9][a-z0-9_-]{0,63}$ ]] || { echo "::error::bad repo"; exit 1; }
+          [[ "$ISSUE" =~ ^[1-9][0-9]{0,9}$ ]] || { echo "::error::bad issue"; exit 1; }
+          [[ "$COMMENT" =~ ^[0-9]{1,20}$ ]] || { echo "::error::bad comment"; exit 1; }
+          case "$REPO" in .github|staged-tools|tool-template|sample-data)
+            echo "::error::$REPO isn't a tool"; exit 1;; esac
+          if [ "$(gh api "repos/$ORG/$REPO" --jq '.topics | index("freva-tool") != null')" != true ]; then
+            echo "::error::$ORG/$REPO isn't a freva-forge tool"; exit 1
+          fi
+          if [ "$COMMENT" = 0 ]; then
+            gh api "repos/$ORG/$REPO/issues/$ISSUE" > request.json
+            jq -r '(.title // "") + "\n" + (.body // "")' request.json > text
+            reactions="repos/$ORG/$REPO/issues/$ISSUE/reactions"
+          else
+            gh api "repos/$ORG/$REPO/issues/comments/$COMMENT" > request.json
+            # the comment must belong to the issue it claims
+            if [ "$(jq -r .issue_url request.json)" != "https://api.github.com/repos/$ORG/$REPO/issues/$ISSUE" ]; then
+              echo "::error::comment $COMMENT isn't on #$ISSUE"; exit 1
+            fi
+            jq -r '.body // ""' request.json > text
+            reactions="repos/$ORG/$REPO/issues/comments/$COMMENT/reactions"
+          fi
+          author=$(jq -r .user.login request.json)
+          if [ "$(jq -r .user.type request.json)" != User ]; then
+            echo "Asked by $author, not a person: nothing to do"; exit 0
+          fi
+          command=$(python3 .github/scripts/forge.py command < text)
+          if [ -z "$command" ]; then echo "No command in the request"; exit 0; fi
+          role=$(gh api "repos/$ORG/$REPO/collaborators/$author/permission" --jq .role_name 2>/dev/null || echo none)
+          reviewer=$(gh api "orgs/$ORG/teams/reviewers/memberships/$author" --jq .state 2>/dev/null || echo none)
+          if [ "$role" != admin ] && [ "$role" != maintain ] && [ "$reviewer" != active ]; then
+            gh issue comment "$ISSUE" -R "$ORG/$REPO" --body \
+              "Sorry @$author, only this tool's maintainers and freva-forge's reviewers can ask me to $command."
+            exit 0
+          fi
+          gh api -X POST "$reactions" -f content=eyes --silent || true
+          branch="" pr=""
+          if pull=$(gh api "repos/$ORG/$REPO/pulls/$ISSUE" 2>/dev/null); then
+            if [ "$(jq -r .head.repo.full_name <<<"$pull")" != "$ORG/$REPO" ]; then
+              gh issue comment "$ISSUE" -R "$ORG/$REPO" --body \
+                "I can't push to forks. Open an issue saying \`@freva-forge-admin, please $command\` and I'll make a pull request of my own."
+              exit 0
+            fi
+            branch=$(jq -r .head.ref <<<"$pull") pr="$ISSUE"
+          fi
+          echo "$author asks for: $command (on ${branch:-a new branch})"
+          { echo "command=$command"; echo "branch=$branch"; echo "pr=$pr"; } >> "$GITHUB_OUTPUT"
+
+  work:
+    name: Do it
+    needs: request
+    if: needs.request.outputs.command != ''
+    runs-on: ubuntu-latest
+    permissions: {}
+    env:
+      COMMAND: ${{ needs.request.outputs.command }}
+      URL: https://github.com/${{ github.repository_owner }}/${{ inputs.repo }}.git
+      BRANCH: ${{ needs.request.outputs.branch }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          path: forge
+
+      - uses: prefix-dev/setup-pixi@v0.11.3
+        with:
+          run-install: false
+          cache: false
+
+      - name: The tool
+        run: |
+          set -euo pipefail
+          git clone -q ${BRANCH:+--branch "$BRANCH"} "$URL" tool
+          python3 -m pip install --quiet copier
+          git config --global user.name forge && git config --global user.email forge@localhost
+
+      - name: Rerender
+        if: env.COMMAND == 'rerender' || env.COMMAND == 'update'
+        working-directory: tool
+        run: |
+          set -euo pipefail
+          copier update --trust --defaults --conflict inline
+          echo "Brought the files that follow [the template](https://github.com/${{ github.repository_owner }}/tool-template) up to date." >> ../summary.md
+
+      - name: Update the environment
+        if: env.COMMAND == 'update'
+        working-directory: tool
+        run: |
+          set -euo pipefail
+          if [ -f pixi.lock ]; then pixi update --json > ../lock.json; else pixi lock; echo '{}' > ../lock.json; fi
+          { echo; echo "### The environment"; echo
+            python3 ../forge/.github/scripts/forge.py lock-changes < ../lock.json; } >> ../summary.md
+
+      - name: Check and test
+        if: env.COMMAND == 'check'
+        working-directory: tool
+        run: |
+          set -uo pipefail
+          outcome=passed
+          pixi run -e test check 2>&1 | tee ../check.log || outcome=failed
+          if [ "$outcome" = passed ]; then
+            { pixi run sample-data && pixi run -e test test; } 2>&1 | tee -a ../check.log || outcome=failed
+          fi
+          { echo "### Check and tests: $outcome"; echo; echo '<details><summary>The end of the log</summary>'; echo
+            echo '```'; tail -n 40 ../check.log; echo '```'; echo '</details>'; } >> ../summary.md
+
+      - name: The changes
+        if: always()
+        run: |
+          cd tool && git add -A && git diff --cached --binary > ../changes.patch || true
+          cd .. && mkdir -p out && cp summary.md changes.patch out/ 2>/dev/null || true
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: result
+          path: out/
+          if-no-files-found: ignore
+          retention-days: 3
+
+  answer:
+    name: Answer
+    needs: [request, work]
+    if: always() && needs.request.outputs.command != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          name: result
+          path: out
+
+      - name: The bot's token
+        id: bot
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ vars.FORGE_APP_ID }}
+          private-key: ${{ secrets.FORGE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+
+      - name: Push, open, comment
+        env:
+          GH_TOKEN: ${{ steps.bot.outputs.token }}
+          ORG: ${{ github.repository_owner }}
+          REPO: ${{ inputs.repo }}
+          ISSUE: ${{ inputs.issue }}
+          COMMAND: ${{ needs.request.outputs.command }}
+          BRANCH: ${{ needs.request.outputs.branch }}
+          PR: ${{ needs.request.outputs.pr }}
+          WORKED: ${{ needs.work.result }}
+          BOT: ${{ steps.bot.outputs.app-slug }}[bot]
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          say() { gh issue comment "$ISSUE" -R "$ORG/$REPO" --body-file -; }
+          if [ "$WORKED" != success ]; then
+            echo "I tried to $COMMAND, but it failed: see [the log]($RUN)." | say; exit 0
+          fi
+          touch out/summary.md out/changes.patch
+          if [ "$COMMAND" = check ]; then
+            { cat out/summary.md; echo; echo "[The run]($RUN)"; } | say; exit 0
+          fi
+          if [ ! -s out/changes.patch ]; then
+            echo "Everything is up to date already, nothing to $COMMAND." | say; exit 0
+          fi
+          git config --global user.name "$BOT"
+          git config --global user.email "$BOT@users.noreply.github.com"
+          git clone -q ${BRANCH:+--branch "$BRANCH"} \
+            "https://x-access-token:$GH_TOKEN@github.com/$ORG/$REPO.git" tool
+          cd tool
+          target=${BRANCH:-forge/$COMMAND-$ISSUE}
+          git checkout -q -B "$target"
+          git apply --index --binary ../out/changes.patch
+          case "$COMMAND" in
+            rerender) message="Rerender from freva-forge/tool-template" title="Rerender";;
+            update) message="Rerender and update the environment" title="Update the template and the environment";;
+          esac
+          git commit -q -m "$message" -m "Asked for in #$ISSUE."
+          if [ -n "$PR" ]; then
+            git push -q origin "$target"
+            { echo "Done: $message, pushed to this pull request."; echo; cat ../out/summary.md; } | say
+          else
+            git push -q -f origin "$target"
+            body=$(printf '%s\n\nAsked for in #%s. [The run](%s)\n\nCloses #%s' \
+              "$(cat ../out/summary.md)" "$ISSUE" "$RUN" "$ISSUE")
+            url=$(gh pr list -R "$ORG/$REPO" --head "$target" --json url --jq '.[0].url')
+            if [ -z "$url" ]; then
+              url=$(gh pr create -R "$ORG/$REPO" --head "$target" --base main --title "$title" \
+                --body "$body")
+            fi
+            echo "Here you go: $url" | say
+          fi

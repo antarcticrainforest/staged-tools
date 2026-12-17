@@ -162,3 +162,90 @@ def test_changed_in_git(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
     subprocess.run([*git, "add", "-A"], check=True)
     subprocess.run([*git, "commit", "-qm", "b"], check=True)
     assert forge.changed_tools(forge.git_changed("HEAD~1", "HEAD")) == ["new-tool"]
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("@freva-forge-admin, please rerender", "rerender"),
+        ("Hi!\n\n@Freva-Forge-Admin please UPDATE the lock file", "update"),
+        ("@freva-forge-admin,please check", None),
+        ("@freva-forge-admin, please rerenderize", None),
+        ("@freva-forge-admin, please delete everything", None),
+        ("please rerender", None),
+        (
+            "@freva-forge-admin, please check\n@freva-forge-admin, please update",
+            "check",
+        ),
+    ],
+)
+def test_command(text: str, expected: str | None) -> None:
+    assert forge.command(text) == expected
+
+
+def conda(name: str, version: str) -> dict[str, str]:
+    return {
+        "conda": f"https://conda.anaconda.org/conda-forge/noarch/{name}-{version}-py_0.conda"
+    }
+
+
+def test_lock_changes() -> None:
+    report = {
+        "version": 1,
+        "environment": {
+            "default": {
+                "linux-64": [
+                    {
+                        "name": "tomli",
+                        "before": conda("tomli", "2.0.2"),
+                        "after": conda("tomli", "2.5.0"),
+                    },
+                    {"name": "new", "after": conda("new", "1.0")},
+                ],
+                "osx-arm64": [
+                    {
+                        "name": "tomli",
+                        "before": conda("tomli", "2.0.2"),
+                        "after": conda("tomli", "2.5.0"),
+                    },
+                ],
+            },
+            "test": {
+                "linux-64": [
+                    {
+                        "name": "freva-tool",
+                        "before": {
+                            "pypi": "git+https://github.com/x/y.git?rev=1#1",
+                            "version": "2612.0.0",
+                        },
+                        "after": {
+                            "pypi": "https://files/freva_tool-2612.1.0-py3-none-any.whl"
+                        },
+                    },
+                    {"name": "gone", "before": conda("gone", "0.1")},
+                ]
+            },
+        },
+    }
+    table = forge.lock_changes(report).splitlines()
+    assert table[2:] == [
+        "| default | new | \u2014 | 1.0 | linux-64 |",
+        "| default | tomli | 2.0.2 | 2.5.0 | linux-64, osx-arm64 |",
+        "| test | freva-tool | 2612.0.0 | 2612.1.0 | linux-64 |",
+        "| test | gone | 0.1 | \u2014 | linux-64 |",
+    ]
+    assert (
+        forge.lock_changes({"version": 1, "environment": {}}) == "No package changed."
+    )
+
+
+def test_main_reads_stdin(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import io
+
+    monkeypatch.setattr(sys, "stdin", io.StringIO("@freva-forge-admin, please update"))
+    assert forge.main(["command"]) == 0
+    monkeypatch.setattr(sys, "stdin", io.StringIO(""))
+    assert forge.main(["lock-changes"]) == 0
+    assert capsys.readouterr().out == "update\nNo package changed.\n"

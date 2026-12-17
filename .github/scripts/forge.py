@@ -5,6 +5,8 @@
     python .github/scripts/forge.py ready                 # tools to create (JSON)
     python .github/scripts/forge.py answers tools/NAME    # copier -d arguments
     python .github/scripts/forge.py info tools/NAME KEY   # name, summary, maintainers
+    python .github/scripts/forge.py command < TEXT        # a comment's bot command
+    python .github/scripts/forge.py lock-changes < JSON   # pixi update --json, a table
 
 The manifest itself is checked by ``freva-tool check``; this checks what
 freva-forge adds: the folder, ``forge.toml``, what may be in a tool.
@@ -38,6 +40,13 @@ RESERVED = frozenset(
     {".github", "staged-tools", "tool-template", "sample-data", EXAMPLE}
 )
 """Names of freva-forge's own repositories."""
+
+
+COMMANDS = ("rerender", "update", "check")
+"""What the bot does when asked in a tool repository."""
+ASK = re.compile(
+    r"@freva-forge-admin,?\s+please\s+(" + "|".join(COMMANDS) + r")\b", re.IGNORECASE
+)
 
 
 class ForgeError(ValueError):
@@ -167,6 +176,55 @@ def info(tool: Path, key: str) -> str:
     raise ForgeError(f"unknown key {key}")
 
 
+def command(text: str) -> Optional[str]:
+    """The first bot command in an issue or comment
+    (``@freva-forge-admin, please rerender``), if any."""
+    found = ASK.search(text)
+    return found.group(1).lower() if found else None
+
+
+def _version(entry: Optional[Dict[str, Any]]) -> Optional[str]:
+    """A locked package's version: given, or from its file name
+    (``name-version-build.conda``, ``name-version-tags.whl``)."""
+    if not entry:
+        return None
+    if entry.get("version"):
+        return str(entry["version"])
+    url = str(entry.get("conda") or entry.get("pypi") or "")
+    stem = url.rsplit("/", 1)[-1]
+    for suffix in (".conda", ".tar.bz2", ".whl", ".tar.gz", ".zip"):
+        stem = stem.removesuffix(suffix)
+    if url.endswith((".conda", ".tar.bz2")):
+        parts = stem.rsplit("-", 2)
+        return parts[1] if len(parts) == 3 else None
+    parts = stem.split("-")
+    return parts[1] if len(parts) > 1 else None
+
+
+def lock_changes(report: Dict[str, Any]) -> str:
+    """``pixi update --json`` as a Markdown table: one row per environment
+    and package, the platforms merged when they agree."""
+    rows: Dict[tuple[str, str, str, str], List[str]] = {}
+    for environment, platforms in sorted(report.get("environment", {}).items()):
+        for platform, changes in sorted(platforms.items()):
+            for change in changes:
+                before = _version(change.get("before")) or "\u2014"
+                after = _version(change.get("after")) or "\u2014"
+                key = (environment, str(change.get("name")), before, after)
+                rows.setdefault(key, []).append(platform)
+    if not rows:
+        return "No package changed."
+    lines = [
+        "| environment | package | before | after | platforms |",
+        "|---|---|---|---|---|",
+    ]
+    for (environment, name, before, after), where in sorted(rows.items()):
+        lines.append(
+            f"| {environment} | {name} | {before} | {after} | {', '.join(where)} |"
+        )
+    return "\n".join(lines)
+
+
 def git_changed(base: str, head: str) -> List[str]:
     """Paths changed between two commits."""
     out = subprocess.run(
@@ -184,25 +242,30 @@ def main(argv: Optional[List[str]] = None) -> int:
     if not args:
         print(__doc__, file=sys.stderr)
         return 2
-    command, rest = args[0], args[1:]
+    action, rest = args[0], args[1:]
     try:
-        if command == "changed":
+        if action == "changed":
             print(json.dumps(changed_tools(git_changed(rest[0], rest[1]))))
-        elif command == "validate":
+        elif action == "validate":
             problems = validate(Path(rest[0]))
             for problem in problems:
                 print(f"::error file={rest[0]}::{problem}", file=sys.stderr)
             if problems:
                 return 1
             print(f"{Path(rest[0]).name}: ok")
-        elif command == "ready":
+        elif action == "ready":
             print(json.dumps(ready()))
-        elif command == "answers":
+        elif action == "answers":
             print("\n".join(answers(Path(rest[0]))))
-        elif command == "info":
+        elif action == "info":
             print(info(Path(rest[0]), rest[1]))
+        elif action == "command":
+            print(command(sys.stdin.read()) or "")
+        elif action == "lock-changes":
+            text = sys.stdin.read().strip()
+            print(lock_changes(json.loads(text) if text else {}))
         else:
-            print(f"unknown command {command}", file=sys.stderr)
+            print(f"unknown command {action}", file=sys.stderr)
             return 2
     except (ForgeError, IndexError) as error:
         print(f"::error::{error or 'missing arguments'}", file=sys.stderr)

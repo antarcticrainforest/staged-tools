@@ -24,6 +24,9 @@ concurrency:
 jobs:
   create:
     name: Create
+    # Started by hand only by people: freva-forge-dispatch (whose key every
+    # tool repository can read) may start workflows here too
+    if: github.event_name == 'push' || !endsWith(github.triggering_actor, '[bot]')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

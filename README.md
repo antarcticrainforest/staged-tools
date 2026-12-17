@@ -58,9 +58,32 @@ your repository.
 - `.github/workflows/create.yml` runs on merges to `main`: it needs the
   org's GitHub App, its id in the variable `FORGE_APP_ID` and its key in
   the secret `FORGE_APP_PRIVATE_KEY`, for this repository only.
-- `.github/workflows/rerender.yml` brings template changes to every tool
-  (repositories with the topic `freva-tool`) as pull requests, weekly.
+- `.github/workflows/command.yml` does what maintainers ask for in their
+  tool's repository (see below). Tool repositories start it with a second
+  app, freva-forge-dispatch (only *Actions: write*, only on this
+  repository; its id and key are the org-wide `FORGE_DISPATCH_APP_ID` and
+  `FORGE_DISPATCH_PRIVATE_KEY`). That key is readable in every tool
+  repository, so `command.yml` checks each request again, and the tool's
+  code runs in a job without any token.
+- Renovate keeps the actions here up to date (`renovate.json`), pinned to
+  commits: this repository holds the bot's key.
 - The decisions are in `.github/scripts/forge.py`, tested in `tests/`.
+
+## 🤖 Asking the bot
+
+In an issue or a comment in a tool's repository, its maintainers and
+freva-forge's reviewers can write:
+
+| | |
+|---|---|
+| `@freva-forge-admin, please rerender` | bring the files that follow the template (CI, pre-commit, licence) up to date |
+| `@freva-forge-admin, please update` | rerender, and update `pixi.lock`; the changes are listed in the pull request |
+| `@freva-forge-admin, please check` | check the manifest and run the tests; the result comes as a comment |
+
+In an issue, the bot opens a pull request that closes it. In a pull
+request (from a branch of the tool's repository, not a fork), it pushes to
+that pull request. Nothing runs on a schedule: tools change when their
+maintainers ask.
 
 ## 📜 Licence
 
